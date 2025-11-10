@@ -1,6 +1,12 @@
 import { Request, Response } from "express";
 import { db } from "../database/banco-mongo.js";
 import { ObjectId } from "mongodb";
+
+// 🧩 Função auxiliar para validar o ID
+function isValidObjectId(id: string) {
+  return ObjectId.isValid(id) && new ObjectId(id).toString() === id;
+}
+
 interface ItemCarrinho {
   produtoId: string;
   quantidade: number;
@@ -21,121 +27,257 @@ interface RequestAuth extends Request {
 }
 
 class CarrinhoController {
-  // Adicionar produto ao carrinho
+  // ✅ Adicionar produto ao carrinho
   async adicionar(req: RequestAuth, res: Response) {
-    const { produtoId, quantidade, precoUnitario, nome } = req.body;
-    const usuarioId = req.usuarioId;
-    if (!usuarioId) return res.status(400).json({ message: "usuarioId é obrigatório" });
+    try {
+      const { produtoId, quantidade, precoUnitario, nome } = req.body;
+      const usuarioId = req.usuarioId;
 
-    let carrinho = await db.collection("carrinhos").findOne({ usuarioId });
+      if (!usuarioId)
+        return res.status(400).json({ message: "usuarioId é obrigatório" });
 
-    const item: ItemCarrinho = { produtoId, quantidade, precoUnitario, nome };
+      if (!produtoId || !quantidade || !precoUnitario || !nome)
+        return res
+          .status(400)
+          .json({ message: "produtoId, quantidade, precoUnitario e nome são obrigatórios" });
 
-    if (!carrinho) {
-      const novoCarrinho: Carrinho = {
-        usuarioId,
-        itens: [item],
-        dataAtualizacao: new Date(),
-        total: item.precoUnitario * item.quantidade,
-      };
-      await db.collection("carrinhos").insertOne(novoCarrinho);
-      return res.status(201).json(novoCarrinho);
-    } else {
-      carrinho.itens.push(item);
-      carrinho.total += item.precoUnitario * item.quantidade;
+      let carrinho = await db.collection("carrinhos").findOne({ usuarioId });
+
+      const item: ItemCarrinho = { produtoId, quantidade, precoUnitario, nome };
+
+      // 🔹 Se o usuário ainda não tem carrinho, cria um novo
+      if (!carrinho) {
+        const novoCarrinho: Carrinho = {
+          usuarioId,
+          itens: [item],
+          dataAtualizacao: new Date(),
+          total: item.precoUnitario * item.quantidade,
+        };
+
+        await db.collection("carrinhos").insertOne(novoCarrinho);
+        return res.status(201).json(novoCarrinho);
+      }
+
+      // 🔹 Se já existe carrinho, verifica se o produto já está na lista
+      const indiceExistente = carrinho.itens.findIndex(
+        (i: ItemCarrinho) => i.produtoId === produtoId
+      );
+
+      if (indiceExistente >= 0) {
+        // ✅ Produto já existe → apenas atualiza a quantidade
+        carrinho.itens[indiceExistente].quantidade += quantidade;
+      } else {
+        // 🔹 Produto novo → adiciona ao carrinho
+        carrinho.itens.push(item);
+      }
+
+      // 🔹 Atualiza total
+      carrinho.total = carrinho.itens.reduce(
+        (soma: number, i: ItemCarrinho) => soma + i.precoUnitario * i.quantidade,
+        0
+      );
+
       carrinho.dataAtualizacao = new Date();
 
+      // 🔹 Salva as alterações
       await db.collection("carrinhos").updateOne(
         { usuarioId },
-        { $set: { itens: carrinho.itens, total: carrinho.total, dataAtualizacao: carrinho.dataAtualizacao } }
+        {
+          $set: {
+            itens: carrinho.itens,
+            total: carrinho.total,
+            dataAtualizacao: carrinho.dataAtualizacao,
+          },
+        }
       );
 
       return res.status(200).json(carrinho);
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ message: "Erro interno ao adicionar ao carrinho" });
     }
   }
 
-  // Listar carrinho do usuário
+  // ✅ Listar carrinho do usuário logado
   async listar(req: RequestAuth, res: Response) {
-    const usuarioId = req.usuarioId;
-    if (!usuarioId) return res.status(401).json({ message: "Não autenticado" });
+    try {
+      const usuarioId = req.usuarioId;
+      if (!usuarioId)
+        return res.status(401).json({ message: "Não autenticado" });
 
-    const carrinho = await db.collection("carrinhos").find({ usuarioId }).toArray();
-    return res.status(200).json(carrinho ?? null);
+      const carrinho = await db.collection("carrinhos").findOne({ usuarioId });
+
+      if (!carrinho) {
+        return res.status(200).json({ _id: null, itens: [] });
+      }
+
+      // Retorna o carrinho completo com ID e itens
+      return res.status(200).json({
+        _id: carrinho._id,
+        itens: carrinho.itens || []
+      });
+
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ message: "Erro ao listar carrinho" });
+    }
   }
 
-  // Remover item do carrinho
+  // ✅ Remover item do carrinho
   async removerItem(req: RequestAuth, res: Response) {
-    const { id } = req.params;
-    const { produtoId } = req.body;
-    if (!id || !produtoId) return res.status(400).json({ message: "ID do carrinho e produto são obrigatórios" });
+    try {
+      const { id, itemId } = req.params; // ✅ Corrigido
+      const produtoId = itemId; // ✅ nome compatível com frontend
 
-    const carrinho = await db.collection("carrinhos").findOne({ _id: new ObjectId(id) });
-    if (!carrinho) return res.status(404).json({ message: "Carrinho não encontrado" });
+      console.log("Removendo item do carrinho:", id, produtoId);
 
-    if (req.role !== "admin" && carrinho.usuarioId !== req.usuarioId)
-      return res.status(403).json({ message: "Sem permissão para alterar este carrinho" });
+      if (!id || !produtoId)
+        return res
+          .status(400)
+          .json({ message: "ID do carrinho e produto são obrigatórios" });
 
-    const novosItens = carrinho.itens.filter((i: ItemCarrinho) => i.produtoId !== produtoId);
-    if (novosItens.length === carrinho.itens.length)
-      return res.status(404).json({ message: "Produto não encontrado no carrinho" });
+      if (!isValidObjectId(id))
+        return res.status(400).json({ message: "ID do carrinho inválido" });
 
-    const novoTotal = novosItens.reduce((soma: number, i: ItemCarrinho) => soma + i.precoUnitario * i.quantidade, 0);
+      const carrinho = await db
+        .collection("carrinhos")
+        .findOne({ _id: new ObjectId(id) });
 
-    await db.collection("carrinhos").updateOne(
-      { _id: new ObjectId(id) },
-      { $set: { itens: novosItens, total: novoTotal, dataAtualizacao: new Date() } }
-    );
+      if (!carrinho)
+        return res.status(404).json({ message: "Carrinho não encontrado" });
 
-    res.status(200).json({ message: "Produto removido com sucesso", carrinho: { ...carrinho, itens: novosItens, total: novoTotal } });
+      // Verifica permissão
+      if (req.role !== "admin" && carrinho.usuarioId !== req.usuarioId)
+        return res.status(403).json({ message: "Sem permissão" });
+
+      const novosItens = carrinho.itens.filter(
+        (i: ItemCarrinho) => i.produtoId !== produtoId
+      );
+
+      if (novosItens.length === carrinho.itens.length)
+        return res
+          .status(404)
+          .json({ message: "Produto não encontrado no carrinho" });
+
+      const novoTotal = novosItens.reduce(
+        (soma: number, i: ItemCarrinho) => soma + i.precoUnitario * i.quantidade,
+        0
+      );
+
+      await db.collection("carrinhos").updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            itens: novosItens,
+            total: novoTotal,
+            dataAtualizacao: new Date(),
+          },
+        }
+      );
+
+      res.status(200).json({
+        message: "Produto removido com sucesso",
+        carrinho: { ...carrinho, itens: novosItens, total: novoTotal },
+      });
+    } catch (err) {
+      console.error("Erro ao remover item:", err);
+      res.status(500).json({ message: "Erro ao remover item" });
+    }
   }
 
-  // Atualizar quantidade de um item
+  // ✅ Atualizar quantidade de item
   async atualizarQuantidade(req: RequestAuth, res: Response) {
-    const { id } = req.params;
-    const { produtoId, quantidade } = req.body;
-    if (!id || !produtoId || quantidade === undefined)
-      return res.status(400).json({ message: "ID, produto e quantidade são obrigatórios" });
+    try {
+      const { id } = req.params;
+      const { produtoId, quantidade } = req.body;
 
-    const carrinho = await db.collection("carrinhos").findOne({ _id: new ObjectId(id) });
-    if (!carrinho) return res.status(404).json({ message: "Carrinho não encontrado" });
+      if (!id || !produtoId || quantidade === undefined)
+        return res
+          .status(400)
+          .json({ message: "ID, produto e quantidade são obrigatórios" });
 
-    if (req.role !== "admin" && carrinho.usuarioId !== req.usuarioId)
-      return res.status(403).json({ message: "Sem permissão para alterar este carrinho" });
+      if (!isValidObjectId(id))
+        return res.status(400).json({ message: "ID inválido" });
 
-    const item = carrinho.itens.find((i: ItemCarrinho) => i.produtoId === produtoId);
-    if (!item) return res.status(404).json({ message: "Produto não encontrado no carrinho" });
+      const carrinho = await db.collection("carrinhos").findOne({ _id: new ObjectId(id) });
+      if (!carrinho)
+        return res.status(404).json({ message: "Carrinho não encontrado" });
 
-    item.quantidade = quantidade;
-    const total = carrinho.itens.reduce((soma: number, i: ItemCarrinho) => soma + i.precoUnitario * i.quantidade, 0);
+      if (req.role !== "admin" && carrinho.usuarioId !== req.usuarioId)
+        return res.status(403).json({ message: "Sem permissão" });
 
-    await db.collection("carrinhos").updateOne(
-      { _id: new ObjectId(id) },
-      { $set: { itens: carrinho.itens, total, dataAtualizacao: new Date() } }
-    );
+      const item = carrinho.itens.find(
+        (i: ItemCarrinho) => i.produtoId === produtoId
+      );
+      if (!item)
+        return res
+          .status(404)
+          .json({ message: "Produto não encontrado no carrinho" });
 
-    res.status(200).json({ message: "Quantidade atualizada com sucesso", carrinho: { ...carrinho, total } });
+      item.quantidade = quantidade;
+      const total = carrinho.itens.reduce(
+        (soma: number, i: ItemCarrinho) =>
+          soma + i.precoUnitario * i.quantidade,
+        0
+      );
+
+      await db.collection("carrinhos").updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            itens: carrinho.itens,
+            total,
+            dataAtualizacao: new Date(),
+          },
+        }
+      );
+
+      res.status(200).json({
+        message: "Quantidade atualizada com sucesso",
+        carrinho: { ...carrinho, total },
+      });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ message: "Erro ao atualizar quantidade" });
+    }
   }
 
-  // Remover carrinho completo
+  // ✅ Remover carrinho completo
   async removerCarrinho(req: RequestAuth, res: Response) {
-    const { id } = req.params;
-    if (!id) return res.status(400).json({ message: "ID é obrigatório" });
+    try {
+      const { id } = req.params;
+      if (!id) return res.status(400).json({ message: "ID é obrigatório" });
 
-    const carrinho = await db.collection("carrinhos").findOne({ _id: new ObjectId(id) });
-    if (!carrinho) return res.status(404).json({ message: "Carrinho não encontrado" });
+      if (!isValidObjectId(id))
+        return res.status(400).json({ message: "ID inválido" });
 
-    if (req.role !== "admin" && carrinho.usuarioId !== req.usuarioId)
-      return res.status(403).json({ message: "Sem permissão para remover este carrinho" });
+      const carrinho = await db.collection("carrinhos").findOne({ _id: new ObjectId(id) });
+      if (!carrinho)
+        return res.status(404).json({ message: "Carrinho não encontrado" });
 
-    await db.collection("carrinhos").deleteOne({ _id: new ObjectId(id) });
-    res.status(200).json({ message: "Carrinho removido com sucesso" });
+      if (req.role !== "admin" && carrinho.usuarioId !== req.usuarioId)
+        return res.status(403).json({ message: "Sem permissão" });
+
+      await db.collection("carrinhos").deleteOne({ _id: new ObjectId(id) });
+      res.status(200).json({ message: "Carrinho removido com sucesso" });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ message: "Erro ao remover carrinho" });
+    }
   }
 
-  // Listar todos os carrinhos (admin)
+  // ✅ Listar todos os carrinhos (somente admin)
   async listarTodos(req: RequestAuth, res: Response) {
-    if (req.role !== "admin") return res.status(403).json({ message: "Sem permissão" });
-    const carrinhos = await db.collection("carrinhos").find().toArray();
-    res.status(200).json(carrinhos);
+    try {
+      if (req.role !== "admin")
+        return res.status(403).json({ message: "Sem permissão" });
+
+      const carrinhos = await db.collection("carrinhos").find().toArray();
+      res.status(200).json(carrinhos);
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ message: "Erro ao listar carrinhos" });
+    }
   }
 }
 
